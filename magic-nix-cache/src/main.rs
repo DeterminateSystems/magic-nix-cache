@@ -234,16 +234,8 @@ struct StateInner {
 #[derive(Debug, Clone)]
 pub(crate) enum FlakeHubAuthSource {
     DeterminateNixd,
+    GitHubActions,
     Netrc(PathBuf),
-}
-
-impl FlakeHubAuthSource {
-    pub(crate) fn as_path_buf(&self) -> PathBuf {
-        match self {
-            Self::Netrc(path) => path.clone(),
-            Self::DeterminateNixd => PathBuf::from(DETERMINATE_TOKEN_PATH),
-        }
-    }
 }
 
 async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Result<()> {
@@ -312,6 +304,14 @@ async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Resu
             recorder.set_fact("flakehub_cache", "disabled".into()).await;
             tracing::info!("Disabling FlakeHub cache.");
             None
+        }
+
+        // dnixd's token is issued for the default API. Other hosts need their own JWT.
+        (_, None, _)
+            if environment.is_github_actions()
+                && args.flakehub_api_server.host_str() != Some("api.flakehub.com") =>
+        {
+            Some(FlakeHubAuthSource::GitHubActions)
         }
 
         // User has no preference, did not pass a netrc, and determinate-nixd is not available
