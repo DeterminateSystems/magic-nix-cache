@@ -124,6 +124,10 @@ struct Args {
     #[arg(long)]
     startup_notification_file: Option<PathBuf>,
 
+    /// The trace log file used when GitHub Actions debug logging is enabled.
+    #[arg(long)]
+    debug_log_file: Option<PathBuf>,
+
     /// Whether or not to diff the store before and after Magic Nix Cache runs
     #[arg(long, default_value_t = false)]
     diff_store: bool,
@@ -247,8 +251,8 @@ impl FlakeHubAuthSource {
     }
 }
 
-async fn main_cli(args: Args, recorder: detsys_ids_client::Recorder) -> Result<()> {
-    let guard = init_logging()?;
+async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Result<()> {
+    let guard = init_logging(args.debug_log_file.take())?;
     let _tracing_guard = guard.appender_guard;
 
     let environment = env::Environment::determine();
@@ -597,7 +601,7 @@ pub struct LogGuard {
     logfile: Option<PathBuf>,
 }
 
-fn init_logging() -> Result<LogGuard> {
+fn init_logging(debug_log_file: Option<PathBuf>) -> Result<LogGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         #[cfg(debug_assertions)]
         return EnvFilter::new("info")
@@ -625,7 +629,14 @@ fn init_logging() -> Result<LogGuard> {
         .or_else(|_| std::env::var("ACTIONS_RUNNER_DEBUG"))
     {
         Ok(val) if val == "1" || val == "true" => {
-            let logfile = debug_logfile();
+            let logfile = debug_log_file.unwrap_or_else(debug_logfile);
+
+            if let Some(parent) = logfile.parent() {
+                create_dir_all(parent).with_context(|| {
+                    format!("Creating trace log directory {}", parent.display())
+                })?;
+            }
+
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
