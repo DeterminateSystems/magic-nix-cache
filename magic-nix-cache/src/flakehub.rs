@@ -13,6 +13,7 @@ use attic_client::{
 
 use reqwest::header::HeaderValue;
 use reqwest::Url;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -85,10 +86,12 @@ pub async fn init_cache(
         }
     }
 
+    let flakehub_password = SecretString::from(flakehub_password);
+
     let server_config = ServerConfig {
         endpoint: flakehub_cache_server.to_string(),
         token: Some(attic_client::config::ServerTokenConfig::Raw {
-            token: flakehub_password.clone(),
+            token: flakehub_password.expose_secret().to_owned(),
         }),
     };
     let api = ApiClient::from_server_config(server_config)?;
@@ -101,7 +104,7 @@ pub async fn init_cache(
             super::FlakeHubAuthSource::Netrc(path) => {
                 if environment.is_github_actions() {
                     let netrc_path_clone = path.to_path_buf();
-                    let initial_github_jwt_clone = flakehub_password.clone();
+                    let initial_github_jwt_clone = flakehub_password.expose_secret().to_owned();
                     let api_clone = api.clone();
 
                     tokio::task::spawn(refresh_github_actions_jwt_worker(
@@ -158,7 +161,7 @@ pub async fn init_cache(
         let response = reqwest::Client::new()
             .get(url.to_owned())
             .header("User-Agent", USER_AGENT)
-            .basic_auth(flakehub_login, Some(&flakehub_password))
+            .basic_auth(flakehub_login, Some(flakehub_password.expose_secret()))
             .send()
             .await?;
 
@@ -453,7 +456,7 @@ async fn refresh_determinate_token_worker(
         {
             Ok(NetrcInfo {
                 flakehub_password, ..
-            }) => flakehub_password,
+            }) => SecretString::from(flakehub_password),
             Err(e) => {
                 tracing::error!(?e, "Failed to extract auth info from netrc");
                 continue;
@@ -461,7 +464,7 @@ async fn refresh_determinate_token_worker(
         };
         tracing::debug!("extracted auth info from netrc");
 
-        match api.set_token(&flakehub_password) {
+        match api.set_token(flakehub_password.expose_secret()) {
             Ok(_) => {
                 inode = current_inode;
                 tracing::debug!("successfully set new auth token, recorded new inode");

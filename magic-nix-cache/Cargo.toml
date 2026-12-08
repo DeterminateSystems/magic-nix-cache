@@ -39,6 +39,7 @@ reqwest = { version = "0.12.5", default-features = false, features = [
   "json",
 ] }
 netrc-rs = "0.1.2"
+secrecy = "0.10"
 attic = { git = "https://github.com/DeterminateSystems/attic", branch = "fixups-for-magic-nix-cache" }
 attic-client = { git = "https://github.com/DeterminateSystems/attic", branch = "fixups-for-magic-nix-cache" }
 indicatif = "0.17"
