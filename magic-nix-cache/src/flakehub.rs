@@ -1,6 +1,5 @@
 use crate::env::Environment;
 use crate::error::{Error, Result};
-use crate::DETERMINATE_NETRC_PATH;
 use anyhow::Context;
 use attic::cache::CacheName;
 use attic::nix_store::{NixStore, StorePath};
@@ -39,54 +38,59 @@ pub async fn init_cache(
     store: Arc<NixStore>,
     auth_method: &super::FlakeHubAuthSource,
 ) -> Result<State> {
-    // Parse netrc to get the credentials for api.flakehub.com.
-    let netrc_path = auth_method.as_path_buf();
-    let NetrcInfo {
-        netrc,
-        flakehub_cache_server_hostname,
-        flakehub_login,
-        flakehub_password,
-    } = extract_info_from_netrc(&netrc_path, flakehub_api_server, flakehub_cache_server).await?;
+    let auth_path = auth_method.as_path_buf();
+    let (flakehub_login, flakehub_password) = match auth_method {
+        super::FlakeHubAuthSource::DeterminateNixd => (
+            "flakehub".to_owned(),
+            read_determinate_token(&auth_path).await?,
+        ),
+        super::FlakeHubAuthSource::Netrc(_) => {
+            let NetrcInfo {
+                netrc,
+                flakehub_cache_server_hostname,
+                flakehub_login,
+                flakehub_password,
+            } = extract_info_from_netrc(&auth_path, flakehub_api_server, flakehub_cache_server)
+                .await?;
 
-    if let super::FlakeHubAuthSource::Netrc(netrc_path) = auth_method {
-        // Append an entry for the FlakeHub cache server to netrc.
-        if !netrc
-            .machines
-            .iter()
-            .any(|machine| machine.name.as_ref() == Some(&flakehub_cache_server_hostname))
-        {
-            let mut netrc_file = tokio::fs::OpenOptions::new()
-                .create(false)
-                .append(true)
-                .open(netrc_path)
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!(
-                        "Failed to open {} for appending: {}",
-                        netrc_path.display(),
-                        e
-                    ))
-                })?;
+            if !netrc
+                .machines
+                .iter()
+                .any(|machine| machine.name.as_ref() == Some(&flakehub_cache_server_hostname))
+            {
+                let mut netrc_file = tokio::fs::OpenOptions::new()
+                    .create(false)
+                    .append(true)
+                    .open(&auth_path)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!(
+                            "Failed to open {} for appending: {}",
+                            auth_path.display(),
+                            e
+                        ))
+                    })?;
 
-            netrc_file
-                .write_all(
-                    format!(
-                        "\nmachine {flakehub_cache_server_hostname} login {flakehub_login} password {flakehub_password}\n\n",
+                netrc_file
+                    .write_all(
+                        format!(
+                            "\nmachine {flakehub_cache_server_hostname} login {flakehub_login} password {flakehub_password}\n\n",
+                        )
+                        .as_bytes(),
                     )
-                    .as_bytes(),
-                )
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!(
-                        "Failed to write credentials to {}: {}",
-                        netrc_path.display(),
-                        e
-                    ))
-                })?;
-        }
-    }
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!(
+                            "Failed to write credentials to {}: {}",
+                            auth_path.display(),
+                            e
+                        ))
+                    })?;
+            }
 
-    let flakehub_password = SecretString::from(flakehub_password);
+            (flakehub_login, SecretString::from(flakehub_password))
+        }
+    };
 
     let server_config = ServerConfig {
         endpoint: flakehub_cache_server.to_string(),
@@ -98,7 +102,7 @@ pub async fn init_cache(
 
     // Periodically refresh JWT when not in GitLab CI (which doesn't have a way for us to request a
     // new token). If we're running in GitHub or Buildkite, and the auth source is determinate-nixd,
-    // we'll refresh the auth info whenever the netrc file is rewritten.
+    // we'll refresh the auth info whenever the token file is rewritten.
     if !environment.is_gitlab_ci() {
         match auth_method {
             super::FlakeHubAuthSource::Netrc(path) => {
@@ -120,20 +124,15 @@ pub async fn init_cache(
             }
             crate::FlakeHubAuthSource::DeterminateNixd => {
                 let api_clone = api.clone();
-                let netrc_file = PathBuf::from(DETERMINATE_NETRC_PATH);
-                let flakehub_api_server_clone = flakehub_api_server.clone();
-                let flakehub_cache_server_clone = flakehub_cache_server.clone();
 
-                let initial_meta = tokio::fs::metadata(&netrc_file).await.map_err(|e| {
-                    Error::Io(e, format!("getting metadata of {}", netrc_file.display()))
+                let initial_meta = tokio::fs::metadata(&auth_path).await.map_err(|e| {
+                    Error::Io(e, format!("getting metadata of {}", auth_path.display()))
                 })?;
                 let initial_inode = initial_meta.ino();
 
                 tokio::task::spawn(refresh_determinate_token_worker(
-                    netrc_file,
+                    auth_path,
                     initial_inode,
-                    flakehub_api_server_clone,
-                    flakehub_cache_server_clone,
                     api_clone,
                 ));
             }
@@ -199,25 +198,29 @@ pub async fn init_cache(
 
     let mp = indicatif::MultiProgress::new();
 
-    let push_session = Pusher::new(
-        store.clone(),
-        api.clone(),
-        cache.to_owned(),
-        cache_config,
-        mp,
-        push_config,
-    )
-    .into_push_session(PushSessionConfig {
-        no_closure: false,
-        ignore_upstream_cache_filter: false,
-    });
+    let push_session = Pusher::new(store, api, cache, cache_config, mp, push_config)
+        .into_push_session(PushSessionConfig {
+            no_closure: false,
+            ignore_upstream_cache_filter: false,
+        });
 
-    let state = State {
+    Ok(State {
         substituter: flakehub_cache_server.to_owned(),
         push_session,
-    };
+    })
+}
 
-    Ok(state)
+async fn read_determinate_token(path: &Path) -> Result<SecretString> {
+    let token = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| Error::Io(error, format!("reading token file {}", path.display())))?;
+    let token = token.trim();
+
+    if token.is_empty() {
+        return Err(Error::Config("Token file is empty".to_owned()));
+    }
+
+    Ok(SecretString::from(token))
 }
 
 #[derive(Debug)]
@@ -414,13 +417,7 @@ async fn rewrite_github_actions_token(
 }
 
 #[tracing::instrument(skip_all)]
-async fn refresh_determinate_token_worker(
-    netrc_file: PathBuf,
-    mut inode: u64,
-    flakehub_api_server: Url,
-    flakehub_cache_server: Url,
-    api: ApiClient,
-) {
+async fn refresh_determinate_token_worker(path: PathBuf, mut inode: u64, api: ApiClient) {
     // NOTE(cole-h): This is a workaround -- at the time of writing, determinate-nixd handles the
     // GitHub Actions JWT refreshing for us, which means we don't know when this will happen. At the
     // moment, it does it roughly every 2 minutes (less than half of the total lifetime of the
@@ -429,9 +426,9 @@ async fn refresh_determinate_token_worker(
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        let meta = tokio::fs::metadata(&netrc_file)
+        let meta = tokio::fs::metadata(&path)
             .await
-            .map_err(|e| Error::Io(e, format!("getting metadata of {}", netrc_file.display())));
+            .map_err(|e| Error::Io(e, format!("getting metadata of {}", path.display())));
 
         let Ok(meta) = meta else {
             tracing::error!(e = ?meta);
@@ -447,22 +444,14 @@ async fn refresh_determinate_token_worker(
 
         tracing::debug!("current inode is different, file changed");
 
-        let flakehub_password = match extract_info_from_netrc(
-            &netrc_file,
-            &flakehub_api_server,
-            &flakehub_cache_server,
-        )
-        .await
-        {
-            Ok(NetrcInfo {
-                flakehub_password, ..
-            }) => SecretString::from(flakehub_password),
+        let flakehub_password = match read_determinate_token(&path).await {
+            Ok(token) => token,
             Err(e) => {
-                tracing::error!(?e, "Failed to extract auth info from netrc");
+                tracing::error!(?e, "Failed to read token file");
                 continue;
             }
         };
-        tracing::debug!("extracted auth info from netrc");
+        tracing::debug!("read auth info from token file");
 
         match api.set_token(flakehub_password.expose_secret()) {
             Ok(_) => {
@@ -475,6 +464,6 @@ async fn refresh_determinate_token_worker(
             }
         }
 
-        tracing::debug!("Stored new token in API client, sleeping for 30s");
+        tracing::debug!("Stored new token in API client, sleeping for 3s");
     }
 }

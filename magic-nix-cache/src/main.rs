@@ -47,7 +47,7 @@ use gha_cache::Credentials;
 
 const DETERMINATE_STATE_DIR: &str = "/nix/var/determinate";
 const DETERMINATE_NIXD_SOCKET_NAME: &str = "determinate-nixd.socket";
-const DETERMINATE_NETRC_PATH: &str = "/nix/var/determinate/netrc";
+const DETERMINATE_TOKEN_PATH: &str = "/nix/var/determinate/token";
 
 // TODO(colemickens): refactor, move with other UDS stuff (or all PBH stuff) to new file
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -239,14 +239,9 @@ pub(crate) enum FlakeHubAuthSource {
 
 impl FlakeHubAuthSource {
     pub(crate) fn as_path_buf(&self) -> PathBuf {
-        match &self {
+        match self {
             Self::Netrc(path) => path.clone(),
-            Self::DeterminateNixd => {
-                let mut path = PathBuf::from(DETERMINATE_STATE_DIR);
-                path.push("netrc");
-
-                path
-            }
+            Self::DeterminateNixd => PathBuf::from(DETERMINATE_TOKEN_PATH),
         }
     }
 }
@@ -331,7 +326,9 @@ async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Resu
 
             if user_netrc_path.is_some() {
                 recorder.set_fact("user_netrc_path", "ignored".into()).await;
-                tracing::info!("Ignoring the user-specified --flakehub-api-server-netrc, in favor of the determinate-nixd netrc");
+                tracing::info!(
+                    "Ignoring the user-specified --flakehub-api-server-netrc, in favor of determinate-nixd credentials"
+                );
             }
 
             Some(FlakeHubAuthSource::DeterminateNixd)
