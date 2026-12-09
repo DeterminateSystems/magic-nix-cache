@@ -47,7 +47,7 @@ use gha_cache::Credentials;
 
 const DETERMINATE_STATE_DIR: &str = "/nix/var/determinate";
 const DETERMINATE_NIXD_SOCKET_NAME: &str = "determinate-nixd.socket";
-const DETERMINATE_NETRC_PATH: &str = "/nix/var/determinate/netrc";
+const DETERMINATE_TOKEN_PATH: &str = "/nix/var/determinate/token";
 
 // TODO(colemickens): refactor, move with other UDS stuff (or all PBH stuff) to new file
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,6 +123,10 @@ struct Args {
     /// File to write to when indicating startup.
     #[arg(long)]
     startup_notification_file: Option<PathBuf>,
+
+    /// The trace log file used when GitHub Actions debug logging is enabled.
+    #[arg(long)]
+    debug_log_file: Option<PathBuf>,
 
     /// Whether or not to diff the store before and after Magic Nix Cache runs
     #[arg(long, default_value_t = false)]
@@ -230,25 +234,12 @@ struct StateInner {
 #[derive(Debug, Clone)]
 pub(crate) enum FlakeHubAuthSource {
     DeterminateNixd,
+    GitHubActions,
     Netrc(PathBuf),
 }
 
-impl FlakeHubAuthSource {
-    pub(crate) fn as_path_buf(&self) -> PathBuf {
-        match &self {
-            Self::Netrc(path) => path.clone(),
-            Self::DeterminateNixd => {
-                let mut path = PathBuf::from(DETERMINATE_STATE_DIR);
-                path.push("netrc");
-
-                path
-            }
-        }
-    }
-}
-
-async fn main_cli(args: Args, recorder: detsys_ids_client::Recorder) -> Result<()> {
-    let guard = init_logging()?;
+async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Result<()> {
+    let guard = init_logging(args.debug_log_file.take())?;
     let _tracing_guard = guard.appender_guard;
 
     let environment = env::Environment::determine();
@@ -315,6 +306,15 @@ async fn main_cli(args: Args, recorder: detsys_ids_client::Recorder) -> Result<(
             None
         }
 
+        // dnixd's token is issued for the default API. Other hosts need their own JWT.
+        (_, None, _)
+            if environment.is_github_actions()
+                && args.flakehub_api_server.host_str() != Some("api.flakehub.com") =>
+        {
+            tracing::info!("Enabling manual GitHub Actions OIDC auth to FlakeHub Cache because the API host was customized");
+            Some(FlakeHubAuthSource::GitHubActions)
+        }
+
         // User has no preference, did not pass a netrc, and determinate-nixd is not available
         (CacheTrinary::NoPreference, None, Dnixd::Missing) => None,
 
@@ -327,7 +327,9 @@ async fn main_cli(args: Args, recorder: detsys_ids_client::Recorder) -> Result<(
 
             if user_netrc_path.is_some() {
                 recorder.set_fact("user_netrc_path", "ignored".into()).await;
-                tracing::info!("Ignoring the user-specified --flakehub-api-server-netrc, in favor of the determinate-nixd netrc");
+                tracing::info!(
+                    "Ignoring the user-specified --flakehub-api-server-netrc, in favor of determinate-nixd credentials"
+                );
             }
 
             Some(FlakeHubAuthSource::DeterminateNixd)
@@ -597,7 +599,7 @@ pub struct LogGuard {
     logfile: Option<PathBuf>,
 }
 
-fn init_logging() -> Result<LogGuard> {
+fn init_logging(debug_log_file: Option<PathBuf>) -> Result<LogGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         #[cfg(debug_assertions)]
         return EnvFilter::new("info")
@@ -625,7 +627,14 @@ fn init_logging() -> Result<LogGuard> {
         .or_else(|_| std::env::var("ACTIONS_RUNNER_DEBUG"))
     {
         Ok(val) if val == "1" || val == "true" => {
-            let logfile = debug_logfile();
+            let logfile = debug_log_file.unwrap_or_else(debug_logfile);
+
+            if let Some(parent) = logfile.parent() {
+                create_dir_all(parent).with_context(|| {
+                    format!("Creating trace log directory {}", parent.display())
+                })?;
+            }
+
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)

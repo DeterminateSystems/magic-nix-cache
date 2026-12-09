@@ -1,6 +1,5 @@
 use crate::env::Environment;
 use crate::error::{Error, Result};
-use crate::DETERMINATE_NETRC_PATH;
 use anyhow::Context;
 use attic::cache::CacheName;
 use attic::nix_store::{NixStore, StorePath};
@@ -13,6 +12,7 @@ use attic_client::{
 
 use reqwest::header::HeaderValue;
 use reqwest::Url;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -38,76 +38,92 @@ pub async fn init_cache(
     store: Arc<NixStore>,
     auth_method: &super::FlakeHubAuthSource,
 ) -> Result<State> {
-    // Parse netrc to get the credentials for api.flakehub.com.
-    let netrc_path = auth_method.as_path_buf();
-    let NetrcInfo {
-        netrc,
-        flakehub_cache_server_hostname,
-        flakehub_login,
-        flakehub_password,
-    } = extract_info_from_netrc(&netrc_path, flakehub_api_server, flakehub_cache_server).await?;
+    let http_client = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
 
-    if let super::FlakeHubAuthSource::Netrc(netrc_path) = auth_method {
-        // Append an entry for the FlakeHub cache server to netrc.
-        if !netrc
-            .machines
-            .iter()
-            .any(|machine| machine.name.as_ref() == Some(&flakehub_cache_server_hostname))
-        {
-            let mut netrc_file = tokio::fs::OpenOptions::new()
-                .create(false)
-                .append(true)
-                .open(netrc_path)
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!(
-                        "Failed to open {} for appending: {}",
-                        netrc_path.display(),
-                        e
-                    ))
-                })?;
+    let (flakehub_login, flakehub_password) = match auth_method {
+        super::FlakeHubAuthSource::DeterminateNixd => (
+            "flakehub".to_owned(),
+            read_determinate_token(Path::new(crate::DETERMINATE_TOKEN_PATH)).await?,
+        ),
+        super::FlakeHubAuthSource::GitHubActions => (
+            "flakehub".to_owned(),
+            get_github_actions_token(&http_client, flakehub_api_server).await?,
+        ),
+        super::FlakeHubAuthSource::Netrc(auth_path) => {
+            let NetrcInfo {
+                netrc,
+                flakehub_cache_server_hostname,
+                flakehub_login,
+                flakehub_password,
+            } = extract_info_from_netrc(auth_path, flakehub_api_server, flakehub_cache_server)
+                .await?;
 
-            netrc_file
-                .write_all(
-                    format!(
-                        "\nmachine {flakehub_cache_server_hostname} login {flakehub_login} password {flakehub_password}\n\n",
+            if !netrc
+                .machines
+                .iter()
+                .any(|machine| machine.name.as_ref() == Some(&flakehub_cache_server_hostname))
+            {
+                let mut netrc_file = tokio::fs::OpenOptions::new()
+                    .create(false)
+                    .append(true)
+                    .open(auth_path)
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!(
+                            "Failed to open {} for appending: {}",
+                            auth_path.display(),
+                            e
+                        ))
+                    })?;
+
+                netrc_file
+                    .write_all(
+                        format!(
+                            "\nmachine {flakehub_cache_server_hostname} login {flakehub_login} password {flakehub_password}\n\n",
+                        )
+                        .as_bytes(),
                     )
-                    .as_bytes(),
-                )
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!(
-                        "Failed to write credentials to {}: {}",
-                        netrc_path.display(),
-                        e
-                    ))
-                })?;
+                    .await
+                    .map_err(|e| {
+                        Error::Internal(format!(
+                            "Failed to write credentials to {}: {}",
+                            auth_path.display(),
+                            e
+                        ))
+                    })?;
+            }
+
+            (flakehub_login, SecretString::from(flakehub_password))
         }
-    }
+    };
 
     let server_config = ServerConfig {
         endpoint: flakehub_cache_server.to_string(),
         token: Some(attic_client::config::ServerTokenConfig::Raw {
-            token: flakehub_password.clone(),
+            token: flakehub_password.expose_secret().to_owned(),
         }),
     };
     let api = ApiClient::from_server_config(server_config)?;
 
     // Periodically refresh JWT when not in GitLab CI (which doesn't have a way for us to request a
     // new token). If we're running in GitHub or Buildkite, and the auth source is determinate-nixd,
-    // we'll refresh the auth info whenever the netrc file is rewritten.
+    // we'll refresh the auth info whenever the token file is rewritten.
     if !environment.is_gitlab_ci() {
         match auth_method {
-            super::FlakeHubAuthSource::Netrc(path) => {
+            super::FlakeHubAuthSource::Netrc(_) | super::FlakeHubAuthSource::GitHubActions => {
                 if environment.is_github_actions() {
-                    let netrc_path_clone = path.to_path_buf();
-                    let initial_github_jwt_clone = flakehub_password.clone();
-                    let api_clone = api.clone();
+                    let netrc_path = if let super::FlakeHubAuthSource::Netrc(path) = auth_method {
+                        Some(path.to_path_buf())
+                    } else {
+                        None
+                    };
 
                     tokio::task::spawn(refresh_github_actions_jwt_worker(
-                        netrc_path_clone,
-                        initial_github_jwt_clone,
-                        api_clone,
+                        netrc_path,
+                        flakehub_password.clone(),
+                        api.clone(),
+                        http_client.clone(),
+                        flakehub_api_server.clone(),
                     ));
                 } else {
                     tracing::warn!(
@@ -117,20 +133,16 @@ pub async fn init_cache(
             }
             crate::FlakeHubAuthSource::DeterminateNixd => {
                 let api_clone = api.clone();
-                let netrc_file = PathBuf::from(DETERMINATE_NETRC_PATH);
-                let flakehub_api_server_clone = flakehub_api_server.clone();
-                let flakehub_cache_server_clone = flakehub_cache_server.clone();
+                let auth_path = PathBuf::from(crate::DETERMINATE_TOKEN_PATH);
 
-                let initial_meta = tokio::fs::metadata(&netrc_file).await.map_err(|e| {
-                    Error::Io(e, format!("getting metadata of {}", netrc_file.display()))
+                let initial_meta = tokio::fs::metadata(&auth_path).await.map_err(|e| {
+                    Error::Io(e, format!("getting metadata of {}", auth_path.display()))
                 })?;
                 let initial_inode = initial_meta.ino();
 
                 tokio::task::spawn(refresh_determinate_token_worker(
-                    netrc_file,
+                    auth_path,
                     initial_inode,
-                    flakehub_api_server_clone,
-                    flakehub_cache_server_clone,
                     api_clone,
                 ));
             }
@@ -155,10 +167,9 @@ pub async fn init_cache(
             }
         }
 
-        let response = reqwest::Client::new()
+        let response = http_client
             .get(url.to_owned())
-            .header("User-Agent", USER_AGENT)
-            .basic_auth(flakehub_login, Some(&flakehub_password))
+            .basic_auth(flakehub_login, Some(flakehub_password.expose_secret()))
             .send()
             .await?;
 
@@ -196,25 +207,29 @@ pub async fn init_cache(
 
     let mp = indicatif::MultiProgress::new();
 
-    let push_session = Pusher::new(
-        store.clone(),
-        api.clone(),
-        cache.to_owned(),
-        cache_config,
-        mp,
-        push_config,
-    )
-    .into_push_session(PushSessionConfig {
-        no_closure: false,
-        ignore_upstream_cache_filter: false,
-    });
+    let push_session = Pusher::new(store, api, cache, cache_config, mp, push_config)
+        .into_push_session(PushSessionConfig {
+            no_closure: false,
+            ignore_upstream_cache_filter: false,
+        });
 
-    let state = State {
+    Ok(State {
         substituter: flakehub_cache_server.to_owned(),
         push_session,
-    };
+    })
+}
 
-    Ok(state)
+async fn read_determinate_token(path: &Path) -> Result<SecretString> {
+    let token = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|error| Error::Io(error, format!("reading token file {}", path.display())))?;
+    let token = token.trim();
+
+    if token.is_empty() {
+        return Err(Error::Config("Token file is empty".to_owned()));
+    }
+
+    Ok(SecretString::from(token))
 }
 
 #[derive(Debug)]
@@ -291,9 +306,11 @@ pub async fn enqueue_paths(state: &State, store_paths: Vec<StorePath>) -> Result
 /// period) to ensure pushing / pulling doesn't stop working.
 #[tracing::instrument(skip_all)]
 async fn refresh_github_actions_jwt_worker(
-    netrc_path: std::path::PathBuf,
-    mut github_jwt: String,
+    netrc_path: Option<PathBuf>,
+    mut github_jwt: SecretString,
     api: ApiClient,
+    github_client: reqwest::Client,
+    flakehub_api_server: Url,
 ) -> Result<()> {
     // NOTE(cole-h): This is a workaround -- at the time of writing, GitHub Actions JWTs are only
     // valid for 5 minutes after being issued. FlakeHub uses these JWTs for authentication, which
@@ -311,32 +328,21 @@ async fn refresh_github_actions_jwt_worker(
     // GitHub recently, don't need to try again until we actually might need to get a new one.
     tokio::time::sleep(next_refresh).await;
 
-    // NOTE(cole-h): https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/configuring-openid-connect-in-cloud-providers#requesting-the-jwt-using-environment-variables
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::ACCEPT,
-        HeaderValue::from_static("application/json;api-version=2.0"),
-    );
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-
-    let github_client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .default_headers(headers)
-        .build()?;
-
     loop {
-        match rewrite_github_actions_token(&github_client, &netrc_path, &github_jwt).await {
+        match refresh_github_actions_token(
+            &github_client,
+            &flakehub_api_server,
+            netrc_path.as_deref(),
+            github_jwt.expose_secret(),
+        )
+        .await
+        {
             Ok(new_github_jwt) => {
                 github_jwt = new_github_jwt;
 
-                api.set_token(&github_jwt)?;
+                api.set_token(github_jwt.expose_secret())?;
 
-                tracing::debug!(
-                    "Stored new token in netrc and API client, sleeping for {next_refresh:?}"
-                );
+                tracing::debug!("Stored new token in API client, sleeping for {next_refresh:?}");
                 tokio::time::sleep(next_refresh).await;
             }
             Err(e) => {
@@ -351,11 +357,10 @@ async fn refresh_github_actions_jwt_worker(
 }
 
 #[tracing::instrument(skip_all)]
-async fn rewrite_github_actions_token(
+async fn get_github_actions_token(
     client: &reqwest::Client,
-    netrc_path: &Path,
-    old_github_jwt: &str,
-) -> Result<String> {
+    flakehub_api_server: &Url,
+) -> Result<SecretString> {
     // NOTE(cole-h): https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/configuring-openid-connect-in-cloud-providers#requesting-the-jwt-using-environment-variables
     let runtime_token = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").map_err(|e| {
         Error::Internal(format!(
@@ -368,13 +373,25 @@ async fn rewrite_github_actions_token(
         ))
     })?;
 
-    let token_request_url = format!("{runtime_url}&audience=api.flakehub.com");
+    let audience = flakehub_api_server
+        .host_str()
+        .ok_or_else(|| Error::Config(format!("bad URL '{flakehub_api_server}'")))?;
+
     let token_response = client
-        .request(reqwest::Method::GET, &token_request_url)
+        .request(reqwest::Method::GET, &runtime_url)
+        .query(&[("audience", audience)])
+        .header(
+            reqwest::header::ACCEPT,
+            HeaderValue::from_static("application/json;api-version=2.0"),
+        )
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )
         .bearer_auth(runtime_token)
         .send()
         .await
-        .with_context(|| format!("sending request to {token_request_url}"))?;
+        .with_context(|| format!("sending request to {runtime_url}"))?;
 
     if let Err(e) = token_response.error_for_status_ref() {
         tracing::error!(?e, "Got error response when requesting token");
@@ -391,33 +408,41 @@ async fn rewrite_github_actions_token(
         .await
         .with_context(|| "converting response into json")?;
 
-    let new_github_jwt_string = token_response.value;
-    let netrc_contents = tokio::fs::read_to_string(netrc_path)
-        .await
-        .with_context(|| format!("failed to read {netrc_path:?} to string"))?;
-    let new_netrc_contents = netrc_contents.replace(old_github_jwt, &new_github_jwt_string);
-
-    // NOTE(cole-h): create the temporary file right next to the real one so we don't run into
-    // cross-device linking issues when renaming
-    let netrc_path_tmp = netrc_path.with_extension("tmp");
-    tokio::fs::write(&netrc_path_tmp, new_netrc_contents)
-        .await
-        .with_context(|| format!("writing new JWT to {netrc_path_tmp:?}"))?;
-    tokio::fs::rename(&netrc_path_tmp, &netrc_path)
-        .await
-        .with_context(|| format!("renaming {netrc_path_tmp:?} to {netrc_path:?}"))?;
-
-    Ok(new_github_jwt_string)
+    Ok(SecretString::from(token_response.value))
 }
 
 #[tracing::instrument(skip_all)]
-async fn refresh_determinate_token_worker(
-    netrc_file: PathBuf,
-    mut inode: u64,
-    flakehub_api_server: Url,
-    flakehub_cache_server: Url,
-    api: ApiClient,
-) {
+async fn refresh_github_actions_token(
+    client: &reqwest::Client,
+    flakehub_api_server: &Url,
+    netrc_path: Option<&Path>,
+    old_github_jwt: &str,
+) -> Result<SecretString> {
+    let new_github_jwt = get_github_actions_token(client, flakehub_api_server).await?;
+
+    if let Some(netrc_path) = netrc_path {
+        let netrc_contents = tokio::fs::read_to_string(netrc_path)
+            .await
+            .with_context(|| format!("failed to read {netrc_path:?} to string"))?;
+        let new_netrc_contents =
+            netrc_contents.replace(old_github_jwt, new_github_jwt.expose_secret());
+
+        // NOTE(cole-h): create the temporary file right next to the real one so we don't run into
+        // cross-device linking issues when renaming
+        let netrc_path_tmp = netrc_path.with_extension("tmp");
+        tokio::fs::write(&netrc_path_tmp, new_netrc_contents)
+            .await
+            .with_context(|| format!("writing new JWT to {netrc_path_tmp:?}"))?;
+        tokio::fs::rename(&netrc_path_tmp, netrc_path)
+            .await
+            .with_context(|| format!("renaming {netrc_path_tmp:?} to {netrc_path:?}"))?;
+    }
+
+    Ok(new_github_jwt)
+}
+
+#[tracing::instrument(skip_all)]
+async fn refresh_determinate_token_worker(path: PathBuf, mut inode: u64, api: ApiClient) {
     // NOTE(cole-h): This is a workaround -- at the time of writing, determinate-nixd handles the
     // GitHub Actions JWT refreshing for us, which means we don't know when this will happen. At the
     // moment, it does it roughly every 2 minutes (less than half of the total lifetime of the
@@ -426,9 +451,9 @@ async fn refresh_determinate_token_worker(
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-        let meta = tokio::fs::metadata(&netrc_file)
+        let meta = tokio::fs::metadata(&path)
             .await
-            .map_err(|e| Error::Io(e, format!("getting metadata of {}", netrc_file.display())));
+            .map_err(|e| Error::Io(e, format!("getting metadata of {}", path.display())));
 
         let Ok(meta) = meta else {
             tracing::error!(e = ?meta);
@@ -444,24 +469,16 @@ async fn refresh_determinate_token_worker(
 
         tracing::debug!("current inode is different, file changed");
 
-        let flakehub_password = match extract_info_from_netrc(
-            &netrc_file,
-            &flakehub_api_server,
-            &flakehub_cache_server,
-        )
-        .await
-        {
-            Ok(NetrcInfo {
-                flakehub_password, ..
-            }) => flakehub_password,
+        let flakehub_password = match read_determinate_token(&path).await {
+            Ok(token) => token,
             Err(e) => {
-                tracing::error!(?e, "Failed to extract auth info from netrc");
+                tracing::error!(?e, "Failed to read token file");
                 continue;
             }
         };
-        tracing::debug!("extracted auth info from netrc");
+        tracing::debug!("read auth info from token file");
 
-        match api.set_token(&flakehub_password) {
+        match api.set_token(flakehub_password.expose_secret()) {
             Ok(_) => {
                 inode = current_inode;
                 tracing::debug!("successfully set new auth token, recorded new inode");
@@ -472,6 +489,6 @@ async fn refresh_determinate_token_worker(
             }
         }
 
-        tracing::debug!("Stored new token in API client, sleeping for 30s");
+        tracing::debug!("Stored new token in API client, sleeping for 3s");
     }
 }
