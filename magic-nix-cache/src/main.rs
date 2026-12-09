@@ -311,6 +311,7 @@ async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Resu
             if environment.is_github_actions()
                 && args.flakehub_api_server.host_str() != Some("api.flakehub.com") =>
         {
+            tracing::info!("Enabling manual GitHub Actions OIDC auth to FlakeHub Cache because the API host was customized");
             Some(FlakeHubAuthSource::GitHubActions)
         }
 
