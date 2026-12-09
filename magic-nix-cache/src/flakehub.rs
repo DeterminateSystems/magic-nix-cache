@@ -311,7 +311,7 @@ async fn refresh_github_actions_jwt_worker(
     api: ApiClient,
     github_client: reqwest::Client,
     flakehub_api_server: Url,
-) -> Result<()> {
+) {
     // NOTE(cole-h): This is a workaround -- at the time of writing, GitHub Actions JWTs are only
     // valid for 5 minutes after being issued. FlakeHub uses these JWTs for authentication, which
     // means that after those 5 minutes have passed and the token is expired, FlakeHub (and by
@@ -328,6 +328,13 @@ async fn refresh_github_actions_jwt_worker(
     // GitHub recently, don't need to try again until we actually might need to get a new one.
     tokio::time::sleep(next_refresh).await;
 
+    // On failure, back off exponentially (1s, 2s, 4s, ... up to 30s), resetting after a success.
+    // The current token still has ~3 minutes left when a refresh first fails, so the cap keeps
+    // several attempts inside that window without hammering GitHub during a longer outage.
+    const INITIAL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut retry_delay = INITIAL_RETRY_DELAY;
+
     loop {
         match refresh_github_actions_token(
             &github_client,
@@ -338,21 +345,37 @@ async fn refresh_github_actions_jwt_worker(
         .await
         {
             Ok(new_github_jwt) => {
+                // Update this before set_token: the netrc (if any) already holds the new token,
+                // so the next rewrite must search for it rather than the old one.
                 github_jwt = new_github_jwt;
 
-                api.set_token(github_jwt.expose_secret())?;
-
-                tracing::debug!("Stored new token in API client, sleeping for {next_refresh:?}");
-                tokio::time::sleep(next_refresh).await;
+                match api.set_token(github_jwt.expose_secret()) {
+                    Ok(()) => {
+                        retry_delay = INITIAL_RETRY_DELAY;
+                        tracing::debug!(
+                            "Stored new token in API client, sleeping for {next_refresh:?}"
+                        );
+                        tokio::time::sleep(next_refresh).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            ?e,
+                            "Failed to store new JWT in API client, trying again in {retry_delay:?}"
+                        );
+                    }
+                }
             }
             Err(e) => {
                 tracing::error!(
                     ?e,
-                    "Failed to get a new JWT from GitHub, trying again in 10 seconds"
+                    "Failed to get a new JWT from GitHub, trying again in {retry_delay:?}"
                 );
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
             }
         }
+
+        tokio::time::sleep(retry_delay).await;
+        retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
     }
 }
 
