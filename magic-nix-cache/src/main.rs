@@ -433,6 +433,7 @@ async fn main_cli(mut args: Args, recorder: detsys_ids_client::Recorder) -> Resu
             store.clone(),
             metrics.clone(),
             narinfo_negative_cache.clone(),
+            args.upstream.clone(),
         )
         .with_context(|| "Failed to initialize GitHub Actions Cache API")?;
 
